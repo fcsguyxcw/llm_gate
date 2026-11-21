@@ -44,7 +44,7 @@ async def process_request(request:Request_client):
                 code=502
             if(code==401 or code==402):
                 code=500
-    except:
+    except httpx.TimeoutException:
         code=502
         return code
         
