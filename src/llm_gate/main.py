@@ -3,10 +3,18 @@ from pydantic import BaseModel
 from fastapi.responses import JSONResponse
 
 import httpx
-import os
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-api_key=os.getenv("DEEPSEEK_API_KEY")
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env")
+
+    upstream_base_url: str = "https://api.deepseek.com"
+    upstream_api_key: str
+    upstream_timeout: float = 60.0
+
+
+settings = Settings()
 
 app=FastAPI()
 
@@ -31,11 +39,11 @@ async def process_request(request:Request_client):
 
 
     }
-    headers={"Authorization":f"Bearer {api_key}"}
+    headers={"Authorization":f"Bearer {settings.upstream_api_key}"}
     try:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=settings.upstream_timeout) as client:
             response=await client.post(
-                url="https://api.deepseek.com/chat/completions",
+                url=f"{settings.upstream_base_url}/chat/completions",
                 headers=headers,
                 json=data
             )
