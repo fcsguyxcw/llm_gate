@@ -1,6 +1,7 @@
 from fastapi import FastAPI
 from pydantic import BaseModel, ConfigDict
 from fastapi.responses import JSONResponse, Response,StreamingResponse
+import json
 import httpx
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -56,6 +57,10 @@ async def process_request(request:Request_client):
                 try:
                     async for chunk in response.aiter_bytes():
                         yield chunk
+                except httpx.RequestError as e:
+                    # 200 已经发出去了，改不了状态码；在流里补一个错误事件，让客户端知道流是断掉的，不是说完了
+                    s=json.dumps({"error":{"message":f"upstream failed mid-stream: {type(e).__name__} {e}","type":"gateway_error"}})
+                    yield f"data: {s}\n\n"
                 finally:
                     await response.aclose()
                     await client.aclose()
