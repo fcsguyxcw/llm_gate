@@ -8,6 +8,8 @@ model 取值：
 - fake-401 / fake-402：返回 401 / 402，模拟上游 key 无效或余额不足
 - fake-400：返回 400，模拟客户端参数错误
 - fake-stream-slow：流式慢速发送 20 块数据，并记录发送块数和连接关闭事件，用来测客户端中途断开
+- fake-stream-break：发 1 块后直接断开连接，模拟上游流到一半崩掉
+- fake-stream-stall：发 1 块后卡住 2 秒不再发，用来触发网关的读超时
 - 其他：stream=True 时返回 3 行 SSE 流；否则返回普通 JSON
 """
 
@@ -56,6 +58,17 @@ async def chat_completions(request: Request):
                 stream_state["closed"].set()
 
         return StreamingResponse(slow_stream(), media_type="text/event-stream")
+
+    if model in ("fake-stream-break", "fake-stream-stall"):
+        async def broken_stream():
+            yield 'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\n'
+            if model == "fake-stream-stall":
+                await asyncio.sleep(2)
+            # 生成器抛异常时，uvicorn 会直接断开连接，不发 chunked 编码的结束标记，
+            # 网关那边的 httpx 会把它当成连接异常中断
+            raise RuntimeError("fake upstream crashed mid-stream")
+
+        return StreamingResponse(broken_stream(), media_type="text/event-stream")
 
     if body.get("stream"):
         async def normal_stream():

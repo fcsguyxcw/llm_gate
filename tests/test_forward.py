@@ -1,3 +1,7 @@
+import json
+
+import pytest
+
 from llm_gate.main import settings
 from tests.fake_upstream import stream_state
 
@@ -95,3 +99,18 @@ def test_stream_client_disconnect_aborts_upstream(client):
 
     assert stream_state["closed"].wait(timeout=0.3), "客户端断开后，网关没有及时关闭上游连接"
     assert stream_state["chunks_sent"] < 10, f"上游继续多发了太多块：{stream_state['chunks_sent']}"
+
+
+@pytest.mark.parametrize("model", ["fake-stream-break", "fake-stream-stall"])
+def test_stream_upstream_failure_mid_stream_ends_with_error_event(client, monkeypatch, model):
+    # 状态码 200 已经发出去了，没法再改成 502；网关要在流里补一个错误事件，
+    # 让客户端能分清"模型说完了"和"网关/上游出事了"，而不是看到一个静悄悄截断的流
+    monkeypatch.setattr(settings, "upstream_timeout", 0.2)
+
+    with client.stream("POST", "/v1/chat/completions", json=chat(model, stream=True)) as resp:
+        assert resp.status_code == 200
+        lines = [line for line in resp.iter_lines() if line]
+
+    assert lines[0] == 'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}'
+    assert lines[-1].startswith("data: "), f"流的最后一行不是 SSE 事件：{lines[-1]!r}"
+    assert "error" in json.loads(lines[-1].removeprefix("data: ")), f"流没有以错误事件结尾：{lines!r}"
