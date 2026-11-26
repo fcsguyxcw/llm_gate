@@ -5,16 +5,24 @@
 model 取值：
 - fake-timeout：睡 2 秒再返回，用来触发网关超时
 - fake-500：返回 500
-- fake-401：返回 401，模拟上游 key 无效
-- 其他：返回 200，并把收到的请求体和 Authorization 头原样放进响应，方便测试检查网关转发了什么
+- fake-401 / fake-402：返回 401 / 402，模拟上游 key 无效或余额不足
+- fake-400：返回 400，模拟客户端参数错误
+- fake-stream-slow：流式慢速发送 20 块数据，并记录发送块数和连接关闭事件，用来测客户端中途断开
+- 其他：stream=True 时返回 3 行 SSE 流；否则返回普通 JSON
 """
 
 import asyncio
+import threading
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 app = FastAPI()
+
+stream_state = {
+    "chunks_sent": 0,
+    "closed": threading.Event(),
+}
 
 
 @app.post("/chat/completions")
@@ -28,6 +36,34 @@ async def chat_completions(request: Request):
         return JSONResponse({"error": {"message": "fake upstream error"}}, status_code=500)
     if model == "fake-401":
         return JSONResponse({"error": {"message": "invalid api key"}}, status_code=401)
+    if model == "fake-402":
+        return JSONResponse({"error": {"message": "insufficient balance"}}, status_code=402)
+    if model == "fake-400":
+        return JSONResponse({"error": {"message": "invalid model"}}, status_code=400)
+
+    if model == "fake-stream-slow":
+        stream_state["chunks_sent"] = 0
+        stream_state["closed"].clear()
+
+        async def slow_stream():
+            try:
+                for i in range(20):
+                    stream_state["chunks_sent"] += 1
+                    # 发足够大的块填满本地 socket 缓冲区，如果对端没关连接，仍能发完；关了连接就会报错中断
+                    yield f"data: {i}-{'x' * 65536}\n\n"
+                    await asyncio.sleep(0.05)
+            finally:
+                stream_state["closed"].set()
+
+        return StreamingResponse(slow_stream(), media_type="text/event-stream")
+
+    if body.get("stream"):
+        async def normal_stream():
+            yield 'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\n'
+            yield 'data: {"choices":[{"index":0,"delta":{"content":" world"}}]}\n\n'
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(normal_stream(), media_type="text/event-stream")
 
     return {
         "id": "chatcmpl-fake",

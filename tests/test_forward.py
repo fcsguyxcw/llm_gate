@@ -1,4 +1,5 @@
 from llm_gate.main import settings
+from tests.fake_upstream import stream_state
 
 
 def chat(model, **extra):
@@ -56,7 +57,41 @@ def test_upstream_unreachable_becomes_502(client, monkeypatch):
     assert "error" in resp.json()
 
 
-def test_stream_request_is_rejected_until_step_2(client):
-    resp = client.post("/v1/chat/completions", json=chat("fake-ok", stream=True))
+def test_stream_forwards_sse_chunks(client):
+    with client.stream("POST", "/v1/chat/completions", json=chat("fake-ok", stream=True)) as resp:
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        lines = [line for line in resp.iter_lines() if line]
 
-    assert resp.status_code == 501
+    assert lines == [
+        'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}',
+        'data: {"choices":[{"index":0,"delta":{"content":" world"}}]}',
+        "data: [DONE]",
+    ]
+
+
+def test_stream_upstream_errors_keep_correct_status(client):
+    assert client.post("/v1/chat/completions", json=chat("fake-400", stream=True)).status_code == 400
+    assert client.post("/v1/chat/completions", json=chat("fake-500", stream=True)).status_code == 502
+    assert client.post("/v1/chat/completions", json=chat("fake-401", stream=True)).status_code == 500
+    assert client.post("/v1/chat/completions", json=chat("fake-402", stream=True)).status_code == 500
+
+
+def test_stream_upstream_timeout_and_unreachable_become_502(client, monkeypatch):
+    monkeypatch.setattr(settings, "upstream_timeout", 0.2)
+    assert client.post("/v1/chat/completions", json=chat("fake-timeout", stream=True)).status_code == 502
+
+    monkeypatch.setattr(settings, "upstream_base_url", "http://127.0.0.1:1")
+    assert client.post("/v1/chat/completions", json=chat("fake-ok", stream=True)).status_code == 502
+
+
+def test_stream_client_disconnect_aborts_upstream(client):
+    # 客户端读到第一块数据就退出 with 块断开连接，假上游应当立即被中断，不会发完 20 块
+    with client.stream("POST", "/v1/chat/completions", json=chat("fake-stream-slow", stream=True)) as resp:
+        assert resp.status_code == 200
+        for line in resp.iter_lines():
+            if line:
+                break  # 客户端只读第一块就断开
+
+    assert stream_state["closed"].wait(timeout=0.3), "客户端断开后，网关没有及时关闭上游连接"
+    assert stream_state["chunks_sent"] < 10, f"上游继续多发了太多块：{stream_state['chunks_sent']}"
