@@ -11,3 +11,9 @@ wheels/
 .DS_Store
 # Secrets
 .env
+
+# Async exercises (local only)
+playground/
+
+.vscode/
+
