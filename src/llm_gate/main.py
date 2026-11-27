@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 
 import anyio
 import httpx
@@ -47,6 +47,16 @@ class Request_client(BaseModel):
     messages:list[dict]
     temperature:float|None=None
     stream:bool=False
+
+
+class ClosingStreamingResponse(StreamingResponse):
+    """StreamingResponse 在发送时被取消（客户端断开），只会丢下 generator，不会关闭它：
+    generator 里的 except/finally 要等垃圾回收才执行，上游连接和记账都跟着悬着。
+    这里保证不管怎么结束，generator 都会被立刻关闭。"""
+
+    async def stream_response(self, send):
+        async with aclosing(self.body_iterator):
+            await super().stream_response(send)
 
 
 def error_response(message:str, code:int):
@@ -138,7 +148,7 @@ async def process_request(request:Request_client, authorization:str|None=Header(
                 finally:
                     await response.aclose()
                     await client.aclose()
-            return StreamingResponse(generator(),media_type="text/event-stream")
+            return ClosingStreamingResponse(generator(),media_type="text/event-stream")
 
         except httpx.RequestError as e:
             await client.aclose()
