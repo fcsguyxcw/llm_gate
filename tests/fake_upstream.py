@@ -10,16 +10,21 @@ model 取值：
 - fake-stream-slow：流式慢速发送 20 块数据，并记录发送块数和连接关闭事件，用来测客户端中途断开
 - fake-stream-break：发 1 块后直接断开连接，模拟上游流到一半崩掉
 - fake-stream-stall：发 1 块后卡住 2 秒不再发，用来触发网关的读超时
-- 其他：stream=True 时返回 3 行 SSE 流；否则返回普通 JSON
+- fake-stream-deepseek：模仿 DeepSeek，usage 挂在最后一个内容块上，不管有没有 include_usage 都带
+- 其他：stream=True 时返回 3 行 SSE 流，请求带 include_usage 时像 OpenAI 一样多发一个 choices 为空的 usage 块；
+  否则返回普通 JSON
 """
 
 import asyncio
+import json
 import threading
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 app = FastAPI()
+
+USAGE = {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
 
 stream_state = {
     "chunks_sent": 0,
@@ -52,7 +57,7 @@ async def chat_completions(request: Request):
                 for i in range(20):
                     stream_state["chunks_sent"] += 1
                     # 发足够大的块填满本地 socket 缓冲区，如果对端没关连接，仍能发完；关了连接就会报错中断
-                    yield f"data: {i}-{'x' * 65536}\n\n"
+                    yield f'data: {json.dumps({"choices": [{"index": 0, "delta": {"content": f"{i}-" + "x" * 65536}}]})}\n\n'
                     await asyncio.sleep(0.05)
             finally:
                 stream_state["closed"].set()
@@ -70,10 +75,22 @@ async def chat_completions(request: Request):
 
         return StreamingResponse(broken_stream(), media_type="text/event-stream")
 
+    if model == "fake-stream-deepseek":
+        async def deepseek_stream():
+            yield 'data: {"choices":[{"index":0,"delta":{"content":"hello"}}],"usage":null}\n\n'
+            yield f'data: {json.dumps({"choices": [{"index": 0, "delta": {"content": ""}}], "usage": USAGE})}\n\n'
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(deepseek_stream(), media_type="text/event-stream")
+
     if body.get("stream"):
+        include_usage = (body.get("stream_options") or {}).get("include_usage")
+
         async def normal_stream():
             yield 'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\n'
             yield 'data: {"choices":[{"index":0,"delta":{"content":" world"}}]}\n\n'
+            if include_usage:
+                yield f'data: {json.dumps({"choices": [], "usage": USAGE})}\n\n'
             yield "data: [DONE]\n\n"
 
         return StreamingResponse(normal_stream(), media_type="text/event-stream")
@@ -89,6 +106,7 @@ async def chat_completions(request: Request):
                 "finish_reason": "stop",
             }
         ],
+        "usage": USAGE,
         "received_body": body,
         "received_authorization": request.headers.get("authorization"),
     }
