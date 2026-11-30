@@ -17,3 +17,6 @@ playground/
 
 .vscode/
 
+
+# Teaching workspace (local only)
+learn/
