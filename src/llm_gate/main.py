@@ -10,8 +10,9 @@ from fastapi import FastAPI, Header
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from redis.exceptions import RedisError
 
-from llm_gate import db, redis_conn
+from llm_gate import db, ratelimit, redis_conn
 
 logger = logging.getLogger("llm_gate")
 
@@ -99,7 +100,7 @@ async def process_request(request:Request_client, authorization:str|None=Header(
     if key is None:
         return error_response("invalid gateway api key", 401)
     api_key_id = key["id"]
-    # 这个 key 的额度：表里是 NULL 就用默认值（0 是合法的额度，所以不能用 or）
+    # 这个 key 的额度：表里是 NULL 就用默认值。不能用 or：那样 0 会被悄悄换成默认值，而 0 应该让 ratelimit 报错
     rpm_limit = key["rpm_limit"] if key["rpm_limit"] is not None else settings.default_rpm_limit
     tpm_limit = key["tpm_limit"] if key["tpm_limit"] is not None else settings.default_tpm_limit
 
@@ -109,16 +110,37 @@ async def process_request(request:Request_client, authorization:str|None=Header(
     # id 在这里生成，而不是由 insert_pending 生成：限流预扣在写账本之前，要用同一个 id（docs/decisions.md「限流检查的位置」）
     record_id = uuid.uuid4()
 
-    # 【限流调用点，Wesley 写】在这里做 RPM 检查和 TPM 预扣（一个 Lua 脚本），在 insert_pending 之前：
-    # 被拒返回 429 + Retry-After；Redis 出错返回 500；预扣成功后如果 insert_pending 失败，要把预扣退回去。
-    # 能用的：redis_conn.client、redis_conn.now()、api_key_id、rpm_limit、tpm_limit、estimated、record_id
+    # 限流检查在写账本之前：被拒的请求不记账（docs/decisions.md「限流检查的位置」）
+    try:
+        reservation = await ratelimit.reserve(api_key_id, rpm_limit, tpm_limit, estimated)
+    except RedisError as e:
+        # Redis 挂了就拒绝请求（docs/decisions.md「Redis 挂了怎么办」）
+        logger.error("rate limiter unavailable, rejecting request: %s: %s", type(e).__name__, e)
+        return error_response("rate limiter unavailable", 500)
+    if not reservation.allowed:
+        resp = error_response(f"rate limit exceeded: {' and '.join(reservation.exceeded)}", 429)
+        resp.headers["Retry-After"] = str(reservation.retry_after)
+        return resp
 
-    await db.insert_pending(record_id, api_key_id, request.model, request.stream, estimated)
+    async def settle_quota(billed: int):
+        try:
+            await ratelimit.settle(api_key_id, tpm_limit, reservation.cost, billed)
+        except RedisError as e:
+            # 请求已经服务完，拒绝不了了；预扣的令牌没退回，额度暂时偏紧，令牌桶会自己补回来
+            logger.error("quota settle failed, reserved tokens not returned: record=%s %s: %s",
+                         record_id, type(e).__name__, e)
+
+    try:
+        await db.insert_pending(record_id, api_key_id, request.model, request.stream, estimated)
+    except Exception:
+        # 账本写不进去，请求不会转发，把预扣全部退回去再抛出
+        await settle_quota(0)
+        raise
 
     async def finish(status: str, billed: int, prompt_tokens: int | None = None, completion_tokens: int | None = None):
         """每种结局都经过这里，而且只经过一次：先写账本，再结算额度（docs/decisions.md「TPM 预扣与结算」）。"""
         await db.settle(record_id, status, billed, prompt_tokens, completion_tokens)
-        # 【额度结算调用点，Wesley 写】按 billed − estimated 多退少补；Redis 出错只记 error 日志，不抛出
+        await settle_quota(billed)
 
     if request.stream:
         # 不管客户端传没传，都让上游在流的最后报 usage；记下客户端自己要没要，决定纯 usage 块转不转
