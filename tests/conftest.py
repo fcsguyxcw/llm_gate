@@ -3,9 +3,11 @@ import os
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import asyncpg
 import pytest
+import redis.asyncio as redis
 import uvicorn
 
 # 必须在 import 网关之前设好：Settings 在 import 时就读取环境变量。
@@ -15,6 +17,9 @@ os.environ["UPSTREAM_API_KEY"] = "test-key"
 ADMIN_DB_URL = "postgresql://llm_gate:llm_gate@127.0.0.1:5432/llm_gate"
 TEST_DB_URL = "postgresql://llm_gate:llm_gate@127.0.0.1:5432/llm_gate_test"
 os.environ["DATABASE_URL"] = TEST_DB_URL
+# 测试用 Redis 的 15 号库，每个测试前清空；开发用的是 0 号库，不会被误删
+TEST_REDIS_URL = "redis://127.0.0.1:6379/15"
+os.environ["REDIS_URL"] = TEST_REDIS_URL
 
 # 测试只连本机的假上游，不能经过机器上的代理：否则代理会替不存在的上游
 # 返回它自己的 502，测试结果取决于跑测试的终端有没有设 NO_PROXY。
@@ -23,7 +28,7 @@ os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from llm_gate import db  # noqa: E402
+from llm_gate import db, redis_conn  # noqa: E402
 from llm_gate.main import app, settings  # noqa: E402
 from tests.fake_upstream import app as fake_app  # noqa: E402
 
@@ -61,6 +66,49 @@ def sql(query, *args):
     return asyncio.run(run())
 
 
+def redis_cmd(*args):
+    """在测试线程里直接发一条 Redis 命令，比如 redis_cmd("GET", key)。理由同 sql()：网关的连接属于另一个事件循环。"""
+    async def run():
+        r = redis.Redis.from_url(TEST_REDIS_URL, decode_responses=True)
+        try:
+            return await r.execute_command(*args)
+        finally:
+            await r.aclose()
+    return asyncio.run(run())
+
+
+def post_concurrently(client, body, n):
+    """同时发出 n 个请求，返回 n 个响应（顺序和完成先后无关，断言时只数状态码）。
+    TestClient 在后台事件循环里跑网关，每个线程的请求都投递进去，在那里就是并发的协程。"""
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        return list(pool.map(lambda _: client.post("/v1/chat/completions", json=body), range(n)))
+
+
+class Clock:
+    def __init__(self, t: float):
+        self.t = t
+
+    def now(self) -> float:
+        return self.t
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """固定限流看到的时间：clock.t = 59.0 设定当前时刻，clock.t += 1 往前走。
+    默认停在整分钟的开头，测试不会碰巧跨过窗口边界，令牌桶也不会在测试期间偷偷补令牌。"""
+    c = Clock(1_800_000_000.0)  # 能被 60 整除
+    monkeypatch.setattr(redis_conn, "now", c.now)
+    return c
+
+
+@pytest.fixture(scope="session")
+def test_redis():
+    try:
+        redis_cmd("PING")
+    except OSError as e:
+        raise RuntimeError("连不上 Redis，先跑 docker compose up -d") from e
+
+
 @pytest.fixture(scope="session")
 def test_database():
     async def create():
@@ -77,12 +125,14 @@ def test_database():
 
 
 @pytest.fixture
-def client(fake_upstream_url, test_database, monkeypatch):
-    """网关的测试客户端：上游指向假上游，每个测试一张干净的账和一个新的网关 key。"""
+def client(fake_upstream_url, test_database, test_redis, monkeypatch):
+    """网关的测试客户端：上游指向假上游，每个测试一张干净的账、一个空的 Redis 库和一个新的网关 key。
+    key 的 rpm_limit / tpm_limit 是 NULL（用默认额度），要别的额度就 sql("UPDATE api_keys SET ...")。"""
     monkeypatch.setattr(settings, "upstream_base_url", fake_upstream_url)
-    # with 会触发 lifespan：建连接池、建表
+    # with 会触发 lifespan：建连接池、建表、连 Redis
     with TestClient(app) as c:
         sql("TRUNCATE usage_records, api_keys RESTART IDENTITY")
+        redis_cmd("FLUSHDB")
         key = db.new_key()
         sql("INSERT INTO api_keys (name, key_hash) VALUES ('test', $1)", db.hash_key(key))
         c.headers["Authorization"] = f"Bearer {key}"

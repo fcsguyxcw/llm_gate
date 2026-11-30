@@ -4,6 +4,7 @@
 
 model 取值：
 - fake-timeout：睡 2 秒再返回，用来触发网关超时
+- fake-slow-ok：睡 0.3 秒再正常返回（流式和非流式都行），让并发请求在上游那里重叠，用来测 TPM 预扣
 - fake-500：返回 500
 - fake-401 / fake-402：返回 401 / 402，模拟上游 key 无效或余额不足
 - fake-400：返回 400，模拟客户端参数错误
@@ -39,6 +40,8 @@ async def chat_completions(request: Request):
 
     if model == "fake-timeout":
         await asyncio.sleep(2)
+    if model == "fake-slow-ok":
+        await asyncio.sleep(0.3)
     if model == "fake-500":
         return JSONResponse({"error": {"message": "fake upstream error"}}, status_code=500)
     if model == "fake-401":

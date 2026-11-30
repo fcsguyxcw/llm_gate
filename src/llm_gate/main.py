@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import uuid
 from contextlib import aclosing, asynccontextmanager
 
 import anyio
@@ -10,7 +11,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from llm_gate import db
+from llm_gate import db, redis_conn
 
 logger = logging.getLogger("llm_gate")
 
@@ -22,6 +23,12 @@ class Settings(BaseSettings):
     upstream_api_key: str
     upstream_timeout: float = 60.0
     database_url: str = "postgresql://llm_gate:llm_gate@127.0.0.1:5432/llm_gate"
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    # Redis 的连接和读写超时（秒）。Redis 挂了时拒绝请求，所以要快速失败（docs/decisions.md）
+    redis_timeout: float = 0.2
+    # api_keys 里 rpm_limit / tpm_limit 为 NULL 的 key 用这两个默认额度
+    default_rpm_limit: int = 60
+    default_tpm_limit: int = 100_000
 
 
 settings = Settings()
@@ -33,7 +40,9 @@ DEFAULT_COMPLETION_ESTIMATE = 1024
 @asynccontextmanager
 async def lifespan(app):
     await db.connect(settings.database_url)
+    await redis_conn.connect(settings.redis_url, settings.redis_timeout)
     yield
+    await redis_conn.close()
     await db.close()
 
 
@@ -71,29 +80,45 @@ def estimate_tokens(data: dict) -> int:
     return prompt + completion
 
 
-async def settle_finished(record_id, usage: dict | None, estimated: int):
+async def settle_finished(finish, record_id, usage: dict | None, estimated: int):
     """上游正常结束时结算：有 usage 按实际值，多退少补。"""
     if usage is None:
         # 上游正常结束却没给 usage，说明上游不支持或者配置错了；先按预估值收，并大声报出来
         logger.error("upstream finished without usage, billing estimate: record=%s", record_id)
-        await db.settle(record_id, "succeeded", estimated)
+        await finish("succeeded", estimated)
         return
-    await db.settle(record_id, "succeeded", usage["prompt_tokens"] + usage["completion_tokens"],
-                    usage["prompt_tokens"], usage["completion_tokens"])
+    await finish("succeeded", usage["prompt_tokens"] + usage["completion_tokens"],
+                 usage["prompt_tokens"], usage["completion_tokens"])
 
 
 @app.post("/v1/chat/completions")
 async def process_request(request:Request_client, authorization:str|None=Header(None)):
     if not authorization or not authorization.startswith("Bearer "):
         return error_response("missing gateway api key", 401)
-    api_key_id = await db.find_key_id(authorization.removeprefix("Bearer "))
-    if api_key_id is None:
+    key = await db.find_key(authorization.removeprefix("Bearer "))
+    if key is None:
         return error_response("invalid gateway api key", 401)
+    api_key_id = key["id"]
+    # 这个 key 的额度：表里是 NULL 就用默认值（0 是合法的额度，所以不能用 or）
+    rpm_limit = key["rpm_limit"] if key["rpm_limit"] is not None else settings.default_rpm_limit
+    tpm_limit = key["tpm_limit"] if key["tpm_limit"] is not None else settings.default_tpm_limit
 
     data=request.model_dump(exclude_none=True)
     headers={"Authorization":f"Bearer {settings.upstream_api_key}"}
     estimated = estimate_tokens(data)
-    record_id = await db.insert_pending(api_key_id, request.model, request.stream, estimated)
+    # id 在这里生成，而不是由 insert_pending 生成：限流预扣在写账本之前，要用同一个 id（docs/decisions.md「限流检查的位置」）
+    record_id = uuid.uuid4()
+
+    # 【限流调用点，Wesley 写】在这里做 RPM 检查和 TPM 预扣（一个 Lua 脚本），在 insert_pending 之前：
+    # 被拒返回 429 + Retry-After；Redis 出错返回 500；预扣成功后如果 insert_pending 失败，要把预扣退回去。
+    # 能用的：redis_conn.client、redis_conn.now()、api_key_id、rpm_limit、tpm_limit、estimated、record_id
+
+    await db.insert_pending(record_id, api_key_id, request.model, request.stream, estimated)
+
+    async def finish(status: str, billed: int, prompt_tokens: int | None = None, completion_tokens: int | None = None):
+        """每种结局都经过这里，而且只经过一次：先写账本，再结算额度（docs/decisions.md「TPM 预扣与结算」）。"""
+        await db.settle(record_id, status, billed, prompt_tokens, completion_tokens)
+        # 【额度结算调用点，Wesley 写】按 billed − estimated 多退少补；Redis 出错只记 error 日志，不抛出
 
     if request.stream:
         # 不管客户端传没传，都让上游在流的最后报 usage；记下客户端自己要没要，决定纯 usage 块转不转
@@ -115,7 +140,7 @@ async def process_request(request:Request_client, authorization:str|None=Header(
                 s=await response.aread()
                 await response.aclose()
                 await client.aclose()
-                await db.settle(record_id, "failed", 0)
+                await finish("failed", 0)
                 return Response(s, code, media_type=response.headers.get("content-type"))
 
             async def generator():
@@ -134,17 +159,17 @@ async def process_request(request:Request_client, authorization:str|None=Header(
                         yield line + "\n"
                 except httpx.RequestError as e:
                     # 上游中途崩了：不收钱
-                    await db.settle(record_id, "failed", 0)
+                    await finish("failed", 0)
                     # 200 已经发出去了，改不了状态码；在流里补一个错误事件，让客户端知道流是断掉的，不是说完了
                     s=json.dumps({"error":{"message":f"upstream failed mid-stream: {type(e).__name__} {e}","type":"gateway_error"}})
                     yield f"data: {s}\n\n"
                 except (asyncio.CancelledError, GeneratorExit):
                     # 客户端中途断开：按预估值收。当前任务已经被取消，不屏蔽的话这里的 await 会被立刻再次取消
                     with anyio.CancelScope(shield=True):
-                        await db.settle(record_id, "cancelled", estimated)
+                        await finish("cancelled", estimated)
                     raise
                 else:
-                    await settle_finished(record_id, usage, estimated)
+                    await settle_finished(finish, record_id, usage, estimated)
                 finally:
                     await response.aclose()
                     await client.aclose()
@@ -152,7 +177,7 @@ async def process_request(request:Request_client, authorization:str|None=Header(
 
         except httpx.RequestError as e:
             await client.aclose()
-            await db.settle(record_id, "failed", 0)
+            await finish("failed", 0)
             return error_response(f"upstream request failed: {type(e).__name__} {e}", 502)
 
     try:
@@ -169,7 +194,7 @@ async def process_request(request:Request_client, authorization:str|None=Header(
                 code=500
     except httpx.RequestError as e:
         # 超时、连接失败等都是上游的问题，按 docs/decisions.md 返回 502
-        await db.settle(record_id, "failed", 0)
+        await finish("failed", 0)
         return error_response(f"upstream request failed: {type(e).__name__} {e}", 502)
 
     if response.status_code == 200:
@@ -177,9 +202,9 @@ async def process_request(request:Request_client, authorization:str|None=Header(
             usage = response.json().get("usage")
         except ValueError:
             usage = None
-        await settle_finished(record_id, usage, estimated)
+        await settle_finished(finish, record_id, usage, estimated)
     else:
-        await db.settle(record_id, "failed", 0)
+        await finish("failed", 0)
 
     # 原样返回上游的响应体：上游返回的不是 JSON 时也不会出错
     return Response(response.content, code, media_type=response.headers.get("content-type"))

@@ -14,6 +14,11 @@ CREATE TABLE IF NOT EXISTS api_keys (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- 每个 key 的额度，NULL 时用 Settings 里的默认值（docs/decisions.md「额度存在哪里」）。
+-- 单独 ALTER 而不是写进上面的 CREATE：已经建好的表也能补上这两列
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS rpm_limit integer;
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS tpm_limit integer;
+
 CREATE TABLE IF NOT EXISTS usage_records (
     id                uuid PRIMARY KEY,
     api_key_id        integer NOT NULL REFERENCES api_keys(id),
@@ -51,18 +56,19 @@ def new_key() -> str:
     return "sk-gate-" + secrets.token_urlsafe(32)
 
 
-async def find_key_id(key: str) -> int | None:
-    return await pool.fetchval("SELECT id FROM api_keys WHERE key_hash = $1", hash_key(key))
+async def find_key(key: str) -> asyncpg.Record | None:
+    """按 key 查出 id 和额度（rpm_limit、tpm_limit 可能是 NULL）。鉴权本来就要查这张表，额度顺带取出来。"""
+    return await pool.fetchrow(
+        "SELECT id, rpm_limit, tpm_limit FROM api_keys WHERE key_hash = $1", hash_key(key)
+    )
 
 
-async def insert_pending(api_key_id: int, model: str, stream: bool, estimated_tokens: int) -> uuid.UUID:
-    record_id = uuid.uuid4()
+async def insert_pending(record_id: uuid.UUID, api_key_id: int, model: str, stream: bool, estimated_tokens: int):
     await pool.execute(
         "INSERT INTO usage_records (id, api_key_id, model, stream, status, estimated_tokens)"
         " VALUES ($1, $2, $3, $4, 'pending', $5)",
         record_id, api_key_id, model, stream, estimated_tokens,
     )
-    return record_id
 
 
 async def settle(record_id: uuid.UUID, status: str, billed_tokens: int,
