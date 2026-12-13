@@ -14,6 +14,9 @@ model 取值：
 - fake-stream-slow：流式慢速发送 20 块数据，并记录发送块数和连接关闭事件，用来测客户端中途断开
 - fake-stream-break：发 1 块后直接断开连接，模拟上游流到一半崩掉
 - fake-stream-stall：发 1 块后卡住 2 秒不再发，用来触发网关的读超时
+- fake-stream-no-done：发 1 块后正常关闭连接，但没发 data: [DONE]，模拟上游没说完就结束了
+- fake-stream-bad-json：发 1 块后发一行不是 JSON 的 data:，再发 [DONE]
+- fake-stream-not-object：发 1 块后发一行是 JSON 但不是对象的 data: null，再发 [DONE]
 - fake-stream-deepseek：模仿 DeepSeek，usage 挂在最后一个内容块上，不管有没有 include_usage 都带
 - 其他：stream=True 时返回 3 行 SSE 流，请求带 include_usage 时像 OpenAI 一样多发一个 choices 为空的 usage 块；
   否则返回普通 JSON
@@ -33,7 +36,8 @@ app = FastAPI()
 MODELS = (
     "fake-ok", "fake-timeout", "fake-slow-ok", "fake-500", "fake-401", "fake-402", "fake-400",
     "fake-stream-slow", "fake-stream-break", "fake-stream-stall", "fake-stream-deepseek",
-    "fake-429", "fake-500-once", "fake-stream-empty",
+    "fake-429", "fake-500-once", "fake-stream-empty", "fake-stream-no-done", "fake-stream-bad-json",
+    "fake-stream-not-object",
 )
 
 # 每个 model 被请求了几次
@@ -104,6 +108,16 @@ async def chat_completions(request: Request):
             raise RuntimeError("fake upstream crashed mid-stream")
 
         return StreamingResponse(broken_stream(), media_type="text/event-stream")
+
+    if model in ("fake-stream-no-done", "fake-stream-bad-json", "fake-stream-not-object"):
+        async def truncated_stream():
+            yield 'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\n'
+            if model in ("fake-stream-bad-json", "fake-stream-not-object"):
+                yield "data: {not json\n\n" if model == "fake-stream-bad-json" else "data: null\n\n"
+                yield "data: [DONE]\n\n"
+            # fake-stream-no-done：生成器正常结束，HTTP 响应完整关闭，只是少了 [DONE]
+
+        return StreamingResponse(truncated_stream(), media_type="text/event-stream")
 
     if model == "fake-stream-deepseek":
         async def deepseek_stream():

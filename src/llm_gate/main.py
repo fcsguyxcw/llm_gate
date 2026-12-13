@@ -52,6 +52,10 @@ class ClosingStreamingResponse(StreamingResponse):
             await super().stream_response(send)
 
 
+class BrokenStream(Exception):
+    """上游的流在第一块之后坏掉了，但不是连接错误：缺了 [DONE]，或者发来的数据不是 JSON 对象。"""
+
+
 def estimate_tokens(data: dict) -> int:
     # 粗略的上限：一个字符最多算一个 token（中文大约如此，英文会估多），
     # completion 按客户端给的 max_tokens，没给就用默认值
@@ -149,11 +153,19 @@ async def process_request(request:Request_client, authorization:str|None=Header(
 
     async def generator():
         usage = None
+        done = False
         try:
             # 按行读才能看懂每个 SSE 事件，从里面找 usage；第一行 open_upstream 已经读到了，放在最前面
             async for line in result.lines:
-                if line.startswith("data: ") and line != "data: [DONE]":
-                    chunk = json.loads(line.removeprefix("data: "))
+                if line == "data: [DONE]":
+                    done = True
+                elif line.startswith("data: "):
+                    try:
+                        chunk = json.loads(line.removeprefix("data: "))
+                    except json.JSONDecodeError as e:
+                        raise BrokenStream(f"upstream sent invalid JSON: {e}") from e
+                    if not isinstance(chunk, dict):
+                        raise BrokenStream(f"upstream sent JSON that is not an object: {line}")
                     if chunk.get("usage"):
                         usage = chunk["usage"]
                         # OpenAI 会单独发一个 choices 为空的 usage 块，客户端没要过就不转；
@@ -161,12 +173,16 @@ async def process_request(request:Request_client, authorization:str|None=Header(
                         if not chunk.get("choices") and not client_wants_usage:
                             continue
                 yield line + "\n"
-        except httpx.RequestError as e:
+            if not done:
+                # 连接正常关闭但没收到 [DONE]：上游没说完，和中途断开一样处理
+                raise BrokenStream("upstream closed the stream without [DONE]")
+        except (httpx.RequestError, BrokenStream) as e:
             # 上游中途崩了：不收钱。第一块已经发给客户端了，不能再重试
             await finish("failed", 0)
             # 200 已经发出去了，改不了状态码；在流里补一个错误事件，让客户端知道流是断掉的，不是说完了
             s=json.dumps({"error":{"message":f"upstream failed mid-stream: {type(e).__name__} {e}","type":"gateway_error"}})
-            yield f"data: {s}\n\n"
+            # 开头多一个换行：上游可能断在 data: 行和它后面的空行之间，不隔开的话错误事件会和上一条粘成一个事件
+            yield f"\ndata: {s}\n\n"
         except (asyncio.CancelledError, GeneratorExit):
             # 客户端中途断开：按预估值收。当前任务已经被取消，不屏蔽的话这里的 await 会被立刻再次取消
             with anyio.CancelScope(shield=True):

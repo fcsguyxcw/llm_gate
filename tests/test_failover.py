@@ -182,16 +182,24 @@ def test_stream_falls_back_when_upstream_dies_before_first_chunk(client, route):
     assert (r["status"], r["served_model"], r["attempts"]) == ("succeeded", "fake-ok/fake-ok", 3)
 
 
-def test_stream_is_not_retried_after_first_chunk(client, route):
-    route("chat", "fake-stream-break", "fake-ok")
+# 第一块之后流坏掉的几种样子：连接断开；连接正常关闭但没有 [DONE]；发来一行不是 JSON、或不是 JSON 对象的数据
+@pytest.mark.parametrize("model", ["fake-stream-break", "fake-stream-no-done", "fake-stream-bad-json",
+                                   "fake-stream-not-object"])
+def test_stream_broken_after_first_chunk_fails_without_retry(client, route, clock, model):
+    set_limits(rpm=1000, tpm=1000)
+    route("chat", model, "fake-ok")
 
-    with client.stream("POST", "/v1/chat/completions", json=chat("chat", stream=True)) as resp:
+    with client.stream("POST", "/v1/chat/completions", json=chat("chat", stream=True, max_tokens=50)) as resp:
         lines = [line for line in resp.iter_lines() if line]
 
     # 第一块已经发给客户端了：只能在流里补错误事件，不能再换备用
-    assert "error" in json.loads(lines[-1].removeprefix("data: "))
+    assert lines[0] == 'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}'
+    assert len(lines) == 2, f"客户端只该收到第一块和错误事件，坏掉的那行和之后的 [DONE] 不转发：{lines!r}"
+    assert "error" in json.loads(lines[-1].removeprefix("data: ")), f"流没有以错误事件结尾：{lines!r}"
     assert calls["fake-ok"] == 0
-    assert (only_record()["status"], only_record()["attempts"]) == ("failed", 1)
+    r = only_record()
+    assert (r["status"], r["billed_tokens"], r["attempts"]) == ("failed", 0, 1)
+    assert tokens_left() == 1000  # 预扣的额度全部退回
 
 
 def test_unknown_model_is_rejected_before_billing(client):
