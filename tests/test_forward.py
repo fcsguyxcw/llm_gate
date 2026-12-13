@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from llm_gate.main import settings
+from llm_gate.config import settings
 from tests.fake_upstream import stream_state
 
 
@@ -43,7 +43,7 @@ def test_upstream_401_becomes_500(client):
 
 
 def test_upstream_timeout_becomes_502(client, monkeypatch):
-    monkeypatch.setattr(settings, "upstream_timeout", 0.2)
+    monkeypatch.setattr(settings, "read_timeout", 0.2)
 
     resp = client.post("/v1/chat/completions", json=chat("fake-timeout", temperature=0.5, stream=False))
 
@@ -51,9 +51,9 @@ def test_upstream_timeout_becomes_502(client, monkeypatch):
     assert "error" in resp.json()
 
 
-def test_upstream_unreachable_becomes_502(client, monkeypatch):
+def test_upstream_unreachable_becomes_502(client, route):
     # 端口 1 上没有服务，连接会被拒绝
-    monkeypatch.setattr(settings, "upstream_base_url", "http://127.0.0.1:1")
+    route("fake-ok", "fake-ok", base_url="http://127.0.0.1:1")
 
     resp = client.post("/v1/chat/completions", json=chat("fake-ok", temperature=0.5, stream=False))
 
@@ -81,11 +81,11 @@ def test_stream_upstream_errors_keep_correct_status(client):
     assert client.post("/v1/chat/completions", json=chat("fake-402", stream=True)).status_code == 500
 
 
-def test_stream_upstream_timeout_and_unreachable_become_502(client, monkeypatch):
-    monkeypatch.setattr(settings, "upstream_timeout", 0.2)
+def test_stream_upstream_timeout_and_unreachable_become_502(client, monkeypatch, route):
+    monkeypatch.setattr(settings, "read_timeout", 0.2)
     assert client.post("/v1/chat/completions", json=chat("fake-timeout", stream=True)).status_code == 502
 
-    monkeypatch.setattr(settings, "upstream_base_url", "http://127.0.0.1:1")
+    route("fake-ok", "fake-ok", base_url="http://127.0.0.1:1")
     assert client.post("/v1/chat/completions", json=chat("fake-ok", stream=True)).status_code == 502
 
 
@@ -105,7 +105,7 @@ def test_stream_client_disconnect_aborts_upstream(client):
 def test_stream_upstream_failure_mid_stream_ends_with_error_event(client, monkeypatch, model):
     # 状态码 200 已经发出去了，没法再改成 502；网关要在流里补一个错误事件，
     # 让客户端能分清"模型说完了"和"网关/上游出事了"，而不是看到一个静悄悄截断的流
-    monkeypatch.setattr(settings, "upstream_timeout", 0.2)
+    monkeypatch.setattr(settings, "read_timeout", 0.2)
 
     with client.stream("POST", "/v1/chat/completions", json=chat(model, stream=True)) as resp:
         assert resp.status_code == 200

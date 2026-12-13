@@ -3,6 +3,7 @@ import os
 import socket
 import threading
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 import asyncpg
@@ -12,7 +13,8 @@ import uvicorn
 
 # 必须在 import 网关之前设好：Settings 在 import 时就读取环境变量。
 # 环境变量优先于 .env，所以测试永远不会用到真实 key。
-os.environ["UPSTREAM_API_KEY"] = "test-key"
+# 路由表在 client fixture 里按假上游的端口填，这里先给一个空的，让 Settings 能构造出来
+os.environ["ROUTES"] = "{}"
 # 测试用单独的库，和开发用的 llm_gate 库共用 docker-compose 起的那个 Postgres
 ADMIN_DB_URL = "postgresql://llm_gate:llm_gate@127.0.0.1:5432/llm_gate"
 TEST_DB_URL = "postgresql://llm_gate:llm_gate@127.0.0.1:5432/llm_gate_test"
@@ -28,8 +30,10 @@ os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from llm_gate import db, redis_conn  # noqa: E402
-from llm_gate.main import app, settings  # noqa: E402
+from llm_gate import db, redis_conn, upstream  # noqa: E402
+from llm_gate.config import Upstream, settings  # noqa: E402
+from llm_gate.main import app  # noqa: E402
+from tests.fake_upstream import MODELS, calls  # noqa: E402
 from tests.fake_upstream import app as fake_app  # noqa: E402
 
 
@@ -128,7 +132,15 @@ def test_database():
 def client(fake_upstream_url, test_database, test_redis, monkeypatch):
     """网关的测试客户端：上游指向假上游，每个测试一张干净的账、一个空的 Redis 库和一个新的网关 key。
     key 的 rpm_limit / tpm_limit 是 NULL（用默认额度），要别的额度就 sql("UPDATE api_keys SET ...")。"""
-    monkeypatch.setattr(settings, "upstream_base_url", fake_upstream_url)
+    # 熔断器存在进程内存里，不清空的话上一个测试打开的熔断会带到下一个测试
+    monkeypatch.setattr(upstream, "breakers", defaultdict(upstream.Breaker))
+    # 重试之间不等：测试只关心试了几次，不关心等了多久
+    monkeypatch.setattr(settings, "retry_backoff", 0)
+    calls.clear()
+    # 每个故障模型一条同名路由，只有一个上游，上游名也用模型名；要多个上游时用 route fixture
+    monkeypatch.setattr(settings, "routes", {
+        m: [Upstream(name=m, base_url=fake_upstream_url, api_key="test-key", model=m)] for m in MODELS
+    })
     # with 会触发 lifespan：建连接池、建表、连 Redis
     with TestClient(app) as c:
         sql("TRUNCATE usage_records, api_keys RESTART IDENTITY")
@@ -137,3 +149,12 @@ def client(fake_upstream_url, test_database, test_redis, monkeypatch):
         sql("INSERT INTO api_keys (name, key_hash) VALUES ('test', $1)", db.hash_key(key))
         c.headers["Authorization"] = f"Bearer {key}"
         yield c
+
+
+@pytest.fixture
+def route(client, fake_upstream_url):
+    """配一条路由：route("chat", "fake-500", "fake-ok") 让逻辑名 chat 先试 fake-500、再试 fake-ok。
+    上游名就是模型名；base_url 默认是假上游，传 base_url="http://127.0.0.1:1" 模拟连不上。"""
+    def set_route(name, *models, base_url=fake_upstream_url):
+        settings.routes[name] = [Upstream(name=m, base_url=base_url, api_key="test-key", model=m) for m in models]
+    return set_route

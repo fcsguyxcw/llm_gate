@@ -7,32 +7,15 @@ from contextlib import aclosing, asynccontextmanager
 import anyio
 import httpx
 from fastapi import FastAPI, Header
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
-from pydantic_settings import BaseSettings, SettingsConfigDict
 from redis.exceptions import RedisError
 
 from llm_gate import db, ratelimit, redis_conn
+from llm_gate.config import settings
+from llm_gate.upstream import Failed, error_response, open_upstream
 
 logger = logging.getLogger("llm_gate")
-
-
-class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env")
-
-    upstream_base_url: str = "https://api.deepseek.com"
-    upstream_api_key: str
-    upstream_timeout: float = 60.0
-    database_url: str = "postgresql://llm_gate:llm_gate@127.0.0.1:5432/llm_gate"
-    redis_url: str = "redis://127.0.0.1:6379/0"
-    # Redis 的连接和读写超时（秒）。Redis 挂了时拒绝请求，所以要快速失败（docs/decisions.md）
-    redis_timeout: float = 0.2
-    # api_keys 里 rpm_limit / tpm_limit 为 NULL 的 key 用这两个默认额度
-    default_rpm_limit: int = 60
-    default_tpm_limit: int = 100_000
-
-
-settings = Settings()
 
 # 客户端没传 max_tokens 时，按这么多 completion token 预估
 DEFAULT_COMPLETION_ESTIMATE = 1024
@@ -69,10 +52,6 @@ class ClosingStreamingResponse(StreamingResponse):
             await super().stream_response(send)
 
 
-def error_response(message:str, code:int):
-    return JSONResponse({"error":{"message":message,"type":"gateway_error"}}, code)
-
-
 def estimate_tokens(data: dict) -> int:
     # 粗略的上限：一个字符最多算一个 token（中文大约如此，英文会估多），
     # completion 按客户端给的 max_tokens，没给就用默认值
@@ -103,9 +82,17 @@ async def process_request(request:Request_client, authorization:str|None=Header(
     # 这个 key 的额度：表里是 NULL 就用默认值。不能用 or：那样 0 会被悄悄换成默认值，而 0 应该让 ratelimit 报错
     rpm_limit = key["rpm_limit"] if key["rpm_limit"] is not None else settings.default_rpm_limit
     tpm_limit = key["tpm_limit"] if key["tpm_limit"] is not None else settings.default_tpm_limit
+    route = settings.routes.get(request.model)
+    if route is None:
+        return error_response(f"unknown model: {request.model}", 400)
 
     data=request.model_dump(exclude_none=True)
-    headers={"Authorization":f"Bearer {settings.upstream_api_key}"}
+    client_wants_usage = False
+    if request.stream:
+        # 不管客户端传没传，都让上游在流的最后报 usage；记下客户端自己要没要，决定纯 usage 块转不转
+        client_options = data.get("stream_options") or {}
+        client_wants_usage = bool(client_options.get("include_usage"))
+        data["stream_options"] = {**client_options, "include_usage": True}
     estimated = estimate_tokens(data)
     # id 在这里生成，而不是由 insert_pending 生成：限流预扣在写账本之前，要用同一个 id（docs/decisions.md「限流检查的位置」）
     record_id = uuid.uuid4()
@@ -137,96 +124,57 @@ async def process_request(request:Request_client, authorization:str|None=Header(
         await settle_quota(0)
         raise
 
+    # 重试和换备用全在 open_upstream 里面；预扣和写账本都在它外面，所以试多少次都只扣一次、记一笔
+    result = await open_upstream(route, data, request.stream)
+    served_model = None if isinstance(result, Failed) else f"{result.upstream.name}/{result.upstream.model}"
+
     async def finish(status: str, billed: int, prompt_tokens: int | None = None, completion_tokens: int | None = None):
         """每种结局都经过这里，而且只经过一次：先写账本，再结算额度（docs/decisions.md「TPM 预扣与结算」）。"""
-        await db.settle(record_id, status, billed, prompt_tokens, completion_tokens)
+        await db.settle(record_id, status, billed, prompt_tokens, completion_tokens, served_model, result.attempts)
         await settle_quota(billed)
 
-    if request.stream:
-        # 不管客户端传没传，都让上游在流的最后报 usage；记下客户端自己要没要，决定纯 usage 块转不转
-        client_options = data.get("stream_options") or {}
-        client_wants_usage = bool(client_options.get("include_usage"))
-        data["stream_options"] = {**client_options, "include_usage": True}
-
-        try:
-            client=httpx.AsyncClient(timeout=settings.upstream_timeout)
-            url=f"{settings.upstream_base_url}/chat/completions"
-            req=client.build_request("POST", url, headers=headers, json=data)
-            response= await client.send(req,stream=True)
-            if(response.status_code!=200):
-                code=response.status_code
-                if response.status_code==401 or response.status_code==402:
-                    code=500
-                if response.status_code<=599 and response.status_code>=500:
-                    code=502
-                s=await response.aread()
-                await response.aclose()
-                await client.aclose()
-                await finish("failed", 0)
-                return Response(s, code, media_type=response.headers.get("content-type"))
-
-            async def generator():
-                usage = None
-                try:
-                    # 按行读才能看懂每个 SSE 事件，从里面找 usage
-                    async for line in response.aiter_lines():
-                        if line.startswith("data: ") and line != "data: [DONE]":
-                            chunk = json.loads(line.removeprefix("data: "))
-                            if chunk.get("usage"):
-                                usage = chunk["usage"]
-                                # OpenAI 会单独发一个 choices 为空的 usage 块，客户端没要过就不转；
-                                # DeepSeek 把 usage 挂在最后一个内容块上，内容块照常转
-                                if not chunk.get("choices") and not client_wants_usage:
-                                    continue
-                        yield line + "\n"
-                except httpx.RequestError as e:
-                    # 上游中途崩了：不收钱
-                    await finish("failed", 0)
-                    # 200 已经发出去了，改不了状态码；在流里补一个错误事件，让客户端知道流是断掉的，不是说完了
-                    s=json.dumps({"error":{"message":f"upstream failed mid-stream: {type(e).__name__} {e}","type":"gateway_error"}})
-                    yield f"data: {s}\n\n"
-                except (asyncio.CancelledError, GeneratorExit):
-                    # 客户端中途断开：按预估值收。当前任务已经被取消，不屏蔽的话这里的 await 会被立刻再次取消
-                    with anyio.CancelScope(shield=True):
-                        await finish("cancelled", estimated)
-                    raise
-                else:
-                    await settle_finished(finish, record_id, usage, estimated)
-                finally:
-                    await response.aclose()
-                    await client.aclose()
-            return ClosingStreamingResponse(generator(),media_type="text/event-stream")
-
-        except httpx.RequestError as e:
-            await client.aclose()
-            await finish("failed", 0)
-            return error_response(f"upstream request failed: {type(e).__name__} {e}", 502)
-
-    try:
-        async with httpx.AsyncClient(timeout=settings.upstream_timeout) as client:
-            response=await client.post(
-                url=f"{settings.upstream_base_url}/chat/completions",
-                headers=headers,
-                json=data
-            )
-            code=response.status_code
-            if(code>=500 and code<=600):
-                code=502
-            if(code==401 or code==402):
-                code=500
-    except httpx.RequestError as e:
-        # 超时、连接失败等都是上游的问题，按 docs/decisions.md 返回 502
+    if isinstance(result, Failed):
         await finish("failed", 0)
-        return error_response(f"upstream request failed: {type(e).__name__} {e}", 502)
+        return result.response
 
-    if response.status_code == 200:
+    response = result.response
+    if not request.stream:
         try:
             usage = response.json().get("usage")
         except ValueError:
             usage = None
         await settle_finished(finish, record_id, usage, estimated)
-    else:
-        await finish("failed", 0)
+        # 原样返回上游的响应体：上游返回的不是 JSON 时也不会出错
+        return Response(result.content, 200, media_type=response.headers.get("content-type"))
 
-    # 原样返回上游的响应体：上游返回的不是 JSON 时也不会出错
-    return Response(response.content, code, media_type=response.headers.get("content-type"))
+    async def generator():
+        usage = None
+        try:
+            # 按行读才能看懂每个 SSE 事件，从里面找 usage；第一行 open_upstream 已经读到了，放在最前面
+            async for line in result.lines:
+                if line.startswith("data: ") and line != "data: [DONE]":
+                    chunk = json.loads(line.removeprefix("data: "))
+                    if chunk.get("usage"):
+                        usage = chunk["usage"]
+                        # OpenAI 会单独发一个 choices 为空的 usage 块，客户端没要过就不转；
+                        # DeepSeek 把 usage 挂在最后一个内容块上，内容块照常转
+                        if not chunk.get("choices") and not client_wants_usage:
+                            continue
+                yield line + "\n"
+        except httpx.RequestError as e:
+            # 上游中途崩了：不收钱。第一块已经发给客户端了，不能再重试
+            await finish("failed", 0)
+            # 200 已经发出去了，改不了状态码；在流里补一个错误事件，让客户端知道流是断掉的，不是说完了
+            s=json.dumps({"error":{"message":f"upstream failed mid-stream: {type(e).__name__} {e}","type":"gateway_error"}})
+            yield f"data: {s}\n\n"
+        except (asyncio.CancelledError, GeneratorExit):
+            # 客户端中途断开：按预估值收。当前任务已经被取消，不屏蔽的话这里的 await 会被立刻再次取消
+            with anyio.CancelScope(shield=True):
+                await finish("cancelled", estimated)
+            raise
+        else:
+            await settle_finished(finish, record_id, usage, estimated)
+        finally:
+            await response.aclose()
+            await result.client.aclose()
+    return ClosingStreamingResponse(generator(),media_type="text/event-stream")

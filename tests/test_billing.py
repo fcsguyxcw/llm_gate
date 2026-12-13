@@ -2,7 +2,7 @@
 
 import json
 
-from llm_gate.main import settings
+from llm_gate.config import settings
 from tests.conftest import sql
 from tests.test_forward import chat
 
@@ -98,8 +98,8 @@ def test_upstream_crash_mid_stream_is_not_billed(client):
     assert (r["status"], r["billed_tokens"], r["prompt_tokens"]) == ("failed", 0, None)
 
 
-def test_upstream_unreachable_is_not_billed(client, monkeypatch):
-    monkeypatch.setattr(settings, "upstream_base_url", "http://127.0.0.1:1")
+def test_upstream_unreachable_is_not_billed(client, route):
+    route("fake-ok", "fake-ok", base_url="http://127.0.0.1:1")
     client.post("/v1/chat/completions", json=chat("fake-ok", stream=True))
 
     assert (only_record()["status"], only_record()["billed_tokens"]) == ("failed", 0)

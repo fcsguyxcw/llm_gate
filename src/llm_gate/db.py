@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS usage_records (
     created_at        timestamptz NOT NULL DEFAULT now(),
     finished_at       timestamptz
 );
+
+-- 实际服务请求的上游（"上游名/模型"，全部失败时为 NULL）和一共试了几次（docs/decisions.md「账本记录重试和备用」）
+ALTER TABLE usage_records ADD COLUMN IF NOT EXISTS served_model text;
+ALTER TABLE usage_records ADD COLUMN IF NOT EXISTS attempts integer;
 """
 
 pool: asyncpg.Pool | None = None
@@ -72,9 +76,10 @@ async def insert_pending(record_id: uuid.UUID, api_key_id: int, model: str, stre
 
 
 async def settle(record_id: uuid.UUID, status: str, billed_tokens: int,
-                 prompt_tokens: int | None = None, completion_tokens: int | None = None):
+                 prompt_tokens: int | None, completion_tokens: int | None,
+                 served_model: str | None, attempts: int):
     await pool.execute(
         "UPDATE usage_records SET status = $2, billed_tokens = $3, prompt_tokens = $4,"
-        " completion_tokens = $5, finished_at = now() WHERE id = $1",
-        record_id, status, billed_tokens, prompt_tokens, completion_tokens,
+        " completion_tokens = $5, served_model = $6, attempts = $7, finished_at = now() WHERE id = $1",
+        record_id, status, billed_tokens, prompt_tokens, completion_tokens, served_model, attempts,
     )

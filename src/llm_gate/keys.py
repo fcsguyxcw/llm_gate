@@ -9,7 +9,7 @@ import sys
 import asyncpg
 
 from llm_gate import db
-from llm_gate.main import settings
+from llm_gate.config import settings
 
 
 async def create(name: str) -> str:

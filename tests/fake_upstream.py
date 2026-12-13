@@ -8,6 +8,9 @@ model 取值：
 - fake-500：返回 500
 - fake-401 / fake-402：返回 401 / 402，模拟上游 key 无效或余额不足
 - fake-400：返回 400，模拟客户端参数错误
+- fake-429：返回 429，模拟上游在限网关的流
+- fake-500-once：第一次返回 500，之后正常返回，模拟一次性的抖动（计数在 calls 里，每个测试前清空）
+- fake-stream-empty：回了 200，但第一块数据之前就断开
 - fake-stream-slow：流式慢速发送 20 块数据，并记录发送块数和连接关闭事件，用来测客户端中途断开
 - fake-stream-break：发 1 块后直接断开连接，模拟上游流到一半崩掉
 - fake-stream-stall：发 1 块后卡住 2 秒不再发，用来触发网关的读超时
@@ -19,11 +22,22 @@ model 取值：
 import asyncio
 import json
 import threading
+from collections import Counter
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 app = FastAPI()
+
+# 上面列出的所有故障模型。测试里每个都配成一条只有一个上游的同名路由（tests/conftest.py）
+MODELS = (
+    "fake-ok", "fake-timeout", "fake-slow-ok", "fake-500", "fake-401", "fake-402", "fake-400",
+    "fake-stream-slow", "fake-stream-break", "fake-stream-stall", "fake-stream-deepseek",
+    "fake-429", "fake-500-once", "fake-stream-empty",
+)
+
+# 每个 model 被请求了几次
+calls: Counter[str] = Counter()
 
 USAGE = {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
 
@@ -37,6 +51,7 @@ stream_state = {
 async def chat_completions(request: Request):
     body = await request.json()
     model = body.get("model")
+    calls[model] += 1
 
     if model == "fake-timeout":
         await asyncio.sleep(2)
@@ -48,6 +63,10 @@ async def chat_completions(request: Request):
         return JSONResponse({"error": {"message": "invalid api key"}}, status_code=401)
     if model == "fake-402":
         return JSONResponse({"error": {"message": "insufficient balance"}}, status_code=402)
+    if model == "fake-429":
+        return JSONResponse({"error": {"message": "rate limited"}}, status_code=429)
+    if model == "fake-500-once" and calls[model] == 1:
+        return JSONResponse({"error": {"message": "fake upstream error"}}, status_code=500)
     if model == "fake-400":
         return JSONResponse({"error": {"message": "invalid model"}}, status_code=400)
 
@@ -66,6 +85,14 @@ async def chat_completions(request: Request):
                 stream_state["closed"].set()
 
         return StreamingResponse(slow_stream(), media_type="text/event-stream")
+
+    if model == "fake-stream-empty":
+        async def empty_stream():
+            # 响应头已经发出（200），第一块之前就抛异常，uvicorn 直接断开连接
+            raise RuntimeError("fake upstream crashed before the first chunk")
+            yield  # 有 yield 才是生成器
+
+        return StreamingResponse(empty_stream(), media_type="text/event-stream")
 
     if model in ("fake-stream-break", "fake-stream-stall"):
         async def broken_stream():
