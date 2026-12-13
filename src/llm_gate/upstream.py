@@ -25,6 +25,12 @@ FAILURES_TO_OPEN = 5  # 连续失败几次打开熔断（docs/decisions.md「熔
 OPEN_SECONDS = 30  # 熔断打开多久以后放一个试探请求
 
 
+# 所有客户端共用一个 SSL 上下文。每次新建 AsyncClient 时默认都会新建一个、重新加载 CA 证书，要 8ms CPU，
+# 压测里网关因此在约 90 个请求/秒时 CPU 跑满，内存涨到 1GB 以上；共用之后新建一个客户端只要 0.08ms。
+# 不共用一个客户端（连接池）：httpcore 的连接池每次请求都要扫一遍所有连接，几百并发时比这还慢（bench/README.md）
+SSL_CONTEXT = httpx.create_ssl_context()
+
+
 def error_response(message: str, code: int) -> JSONResponse:
     return JSONResponse({"error": {"message": message, "type": "gateway_error"}}, code)
 
@@ -122,7 +128,7 @@ async def prepend(first: str, rest: AsyncIterator[str]) -> AsyncIterator[str]:
 
 async def try_once(up: Upstream, data: dict, stream: bool) -> Opened:
     """向一个上游发一次请求。成功返回 Opened，失败抛 AttemptFailed，失败时连接都已关闭。"""
-    client = httpx.AsyncClient(timeout=httpx.Timeout(settings.read_timeout, connect=settings.connect_timeout))
+    client = httpx.AsyncClient(verify=SSL_CONTEXT, timeout=httpx.Timeout(settings.read_timeout, connect=settings.connect_timeout))
     try:
         request = client.build_request(
             "POST", f"{up.base_url}/chat/completions",
