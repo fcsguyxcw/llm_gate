@@ -18,6 +18,7 @@ model 取值：
 - fake-stream-bad-json：发 1 块后发一行不是 JSON 的 data:，再发 [DONE]
 - fake-stream-not-object：发 1 块后发一行是 JSON 但不是对象的 data: null，再发 [DONE]
 - fake-stream-deepseek：模仿 DeepSeek，usage 挂在最后一个内容块上，不管有没有 include_usage 都带
+- fake-bench：压测用（bench/load.py）。流式固定发 BENCH_CHUNKS 块、每块间隔 BENCH_INTERVAL 秒，最后发 usage 和 [DONE]
 - 其他：stream=True 时返回 3 行 SSE 流，请求带 include_usage 时像 OpenAI 一样多发一个 choices 为空的 usage 块；
   否则返回普通 JSON
 """
@@ -44,6 +45,9 @@ MODELS = (
 calls: Counter[str] = Counter()
 
 USAGE = {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+
+BENCH_CHUNKS = 20
+BENCH_INTERVAL = 0.05
 
 stream_state = {
     "chunks_sent": 0,
@@ -118,6 +122,17 @@ async def chat_completions(request: Request):
             # fake-stream-no-done：生成器正常结束，HTTP 响应完整关闭，只是少了 [DONE]
 
         return StreamingResponse(truncated_stream(), media_type="text/event-stream")
+
+    if model == "fake-bench":
+        async def bench_stream():
+            for i in range(BENCH_CHUNKS):
+                await asyncio.sleep(BENCH_INTERVAL)
+                yield f'data: {json.dumps({"choices": [{"index": 0, "delta": {"content": f"tok{i} "}}]})}\n\n'
+            usage = {"prompt_tokens": 5, "completion_tokens": BENCH_CHUNKS, "total_tokens": 5 + BENCH_CHUNKS}
+            yield f'data: {json.dumps({"choices": [], "usage": usage})}\n\n'
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(bench_stream(), media_type="text/event-stream")
 
     if model == "fake-stream-deepseek":
         async def deepseek_stream():

@@ -1,0 +1,28 @@
+{"mode":"direct"}
+{"concurrency": 1, "requests": 15, "ok_per_s": 0.9, "success_rate": 1.0, "ttft_ms": {"p50": 53.9, "p95": 56.8, "p99": 56.8}, "total_ms": {"p50": 1030.0, "p95": 1079.1, "p99": 1079.1}, "errors": {}, "peak": {"cpu_pct": 1.2, "rss_mb": 49.3, "fds": 12}}
+{"mode":"gateway"}
+{"concurrency": 1, "requests": 15, "ok_per_s": 0.9, "success_rate": 1.0, "ttft_ms": {"p50": 74.5, "p95": 95.8, "p99": 95.8}, "total_ms": {"p50": 1048.8, "p95": 1087.4, "p99": 1087.4}, "errors": {}, "peak": {"cpu_pct": 4.4, "rss_mb": 81.3, "fds": 27}}
+{"mode":"direct"}
+{"concurrency": 10, "requests": 150, "ok_per_s": 9.4, "success_rate": 1.0, "ttft_ms": {"p50": 56.8, "p95": 64.6, "p99": 68.4}, "total_ms": {"p50": 1040.5, "p95": 1099.7, "p99": 1102.9}, "errors": {}, "peak": {"cpu_pct": 4.2, "rss_mb": 49.7, "fds": 21}}
+{"mode":"gateway"}
+{"concurrency": 10, "requests": 145, "ok_per_s": 9.0, "success_rate": 1.0, "ttft_ms": {"p50": 85.0, "p95": 158.8, "p99": 166.9}, "total_ms": {"p50": 1049.2, "p95": 1128.6, "p99": 1133.3}, "errors": {}, "peak": {"cpu_pct": 33.6, "rss_mb": 155.5, "fds": 52}}
+{"mode":"direct"}
+{"concurrency": 50, "requests": 750, "ok_per_s": 46.7, "success_rate": 1.0, "ttft_ms": {"p50": 66.1, "p95": 88.8, "p99": 95.5}, "total_ms": {"p50": 1058.3, "p95": 1078.5, "p99": 1089.2}, "errors": {}, "peak": {"cpu_pct": 11.7, "rss_mb": 51.0, "fds": 61}}
+{"mode":"gateway"}
+{"concurrency": 50, "requests": 707, "ok_per_s": 44.0, "success_rate": 1.0, "ttft_ms": {"p50": 113.5, "p95": 360.1, "p99": 482.8}, "total_ms": {"p50": 1075.3, "p95": 1288.8, "p99": 1494.0}, "errors": {}, "peak": {"cpu_pct": 84.6, "rss_mb": 369.1, "fds": 134}}
+{"mode":"direct"}
+{"concurrency": 100, "requests": 1500, "ok_per_s": 93.9, "success_rate": 1.0, "ttft_ms": {"p50": 75.2, "p95": 94.0, "p99": 110.7}, "total_ms": {"p50": 1051.1, "p95": 1080.7, "p99": 1092.6}, "errors": {}, "peak": {"cpu_pct": 19.0, "rss_mb": 52.6, "fds": 111}}
+{"mode":"gateway"}
+{"concurrency": 100, "requests": 1298, "ok_per_s": 80.8, "success_rate": 1.0, "ttft_ms": {"p50": 218.3, "p95": 514.3, "p99": 938.6}, "total_ms": {"p50": 1153.2, "p95": 1496.3, "p99": 1955.1}, "errors": {}, "peak": {"cpu_pct": 97.9, "rss_mb": 894.2, "fds": 234}}
+{"mode":"direct"}
+{"concurrency": 200, "requests": 2904, "ok_per_s": 182.0, "success_rate": 1.0, "ttft_ms": {"p50": 85.1, "p95": 118.5, "p99": 132.0}, "total_ms": {"p50": 1062.9, "p95": 1099.9, "p99": 1117.2}, "errors": {}, "peak": {"cpu_pct": 28.4, "rss_mb": 50.6, "fds": 211}}
+{"mode":"gateway"}
+{"concurrency": 200, "requests": 1465, "ok_per_s": 86.2, "success_rate": 1.0, "ttft_ms": {"p50": 1176.0, "p95": 1993.4, "p99": 2356.9}, "total_ms": {"p50": 2134.1, "p95": 2974.4, "p99": 3342.6}, "errors": {}, "peak": {"cpu_pct": 100.0, "rss_mb": 1105.1, "fds": 350}}
+{"mode":"direct"}
+{"concurrency": 500, "requests": 6714, "ok_per_s": 417.7, "success_rate": 1.0, "ttft_ms": {"p50": 162.9, "p95": 288.4, "p99": 327.9}, "total_ms": {"p50": 1153.6, "p95": 1273.6, "p99": 1298.2}, "errors": {}, "peak": {"cpu_pct": 32.5, "rss_mb": 60.9, "fds": 511}}
+{"mode":"gateway"}
+{"concurrency": 500, "requests": 1949, "ok_per_s": 86.0, "success_rate": 0.8958, "ttft_ms": {"p50": 4293.0, "p95": 7063.7, "p99": 9785.2}, "total_ms": {"p50": 5251.8, "p95": 8039.3, "p99": 10744.4}, "errors": {"ConnectError": 203}, "peak": {"cpu_pct": 100.0, "rss_mb": 1183.9, "fds": 651}}
+{"mode":"direct"}
+{"concurrency": 1000, "requests": 9368, "ok_per_s": 574.7, "success_rate": 1.0, "ttft_ms": {"p50": 546.7, "p95": 811.1, "p99": 851.8}, "total_ms": {"p50": 1609.2, "p95": 1793.9, "p99": 1845.9}, "errors": {}, "peak": {"cpu_pct": 40.9, "rss_mb": 76.5, "fds": 1011}}
+{"mode":"gateway"}
+{"concurrency": 1000, "requests": 2488, "ok_per_s": 85.9, "success_rate": 0.8798, "ttft_ms": {"p50": 8960.8, "p95": 14462.9, "p99": 18397.7}, "total_ms": {"p50": 9948.9, "p95": 15463.7, "p99": 19366.6}, "errors": {"ConnectError": 299}, "peak": {"cpu_pct": 100.0, "rss_mb": 1308.1, "fds": 1164}}

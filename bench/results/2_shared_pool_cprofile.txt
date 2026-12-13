@@ -1,0 +1,33 @@
+         105704933 function calls (105535365 primitive calls) in 15.403 seconds
+
+   Ordered by: internal time
+   List reduced from 6128 to 25 due to restriction <25>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+ 42591277    3.239    0.000    4.612    0.000 /Users/wesley/Desktop/llm_gate/.venv/lib/python3.13/site-packages/httpcore/_async/connection.py:192(is_idle)
+     2303    2.625    0.001   10.743    0.005 /Users/wesley/Desktop/llm_gate/.venv/lib/python3.13/site-packages/httpcore/_async/connection_pool.py:270(_assign_requests_to_connections)
+   216167    1.794    0.000    1.794    0.000 {method 'poll' of 'select.poll' objects}
+    33761    1.507    0.000    1.507    0.000 {method 'control' of 'select.kqueue' objects}
+ 42525129    1.373    0.000    1.373    0.000 /Users/wesley/Desktop/llm_gate/.venv/lib/python3.13/site-packages/httpcore/_async/http11.py:288(is_idle)
+   216727    0.236    0.000    0.819    0.000 /Users/wesley/Desktop/llm_gate/.venv/lib/python3.13/site-packages/anyio/abc/_sockets.py:143(extra_attributes)
+    30030    0.232    0.000    0.232    0.000 {method 'send' of '_socket.socket' objects}
+   217937    0.133    0.000    0.133    0.000 {method 'getpeername' of '_socket.socket' objects}
+   216167    0.130    0.000    2.015    0.000 /Users/wesley/Desktop/llm_gate/.venv/lib/python3.13/site-packages/httpcore/_utils.py:8(is_socket_readable)
+   216727    0.089    0.000    3.079    0.000 /Users/wesley/Desktop/llm_gate/.venv/lib/python3.13/site-packages/httpcore/_backends/anyio.py:82(get_extra_info)
+   649621    0.081    0.000    0.192    0.000 /Users/wesley/Desktop/llm_gate/.venv/lib/python3.13/site-packages/anyio/_backends/_asyncio.py:1415(_raw_socket)
+   325603    0.077    0.000    3.173    0.000 /Users/wesley/Desktop/llm_gate/.venv/lib/python3.13/site-packages/httpcore/_async/http11.py:274(has_expired)
+      596    0.075    0.000    0.075    0.000 {method 'read' of '_io.BufferedReader' objects}
+   216727    0.074    0.000    0.975    0.000 /Users/wesley/Desktop/llm_gate/.venv/lib/python3.13/site-packages/anyio/_core/_typedattr.py:67(extra)
+   651560    0.071    0.000    0.111    0.000 /Users/wesley/.local/share/uv/python/cpython-3.13.16-macos-aarch64-none/lib/python3.13/asyncio/transports.py:19(get_extra_info)
+   923409    0.067    0.000    0.067    0.000 {method 'get' of 'dict' objects}
+1066188/1053417    0.059    0.000    0.069    0.000 {built-in method builtins.isinstance}
+    29595    0.058    0.000    0.208    0.000 <frozen importlib._bootstrap_external>:1625(find_spec)
+    31290    0.057    0.000    0.057    0.000 {built-in method posix.stat}
+    49121    0.051    0.000    0.158    0.000 /Users/wesley/Desktop/llm_gate/.venv/lib/python3.13/site-packages/h11/_connection.py:272(_process_event)
+728474/696141    0.050    0.000    0.055    0.000 {built-in method builtins.len}
+   219728    0.045    0.000    0.149    0.000 /Users/wesley/.local/share/uv/python/cpython-3.13.16-macos-aarch64-none/lib/python3.13/socket.py:517(family)
+   148665    0.045    0.000    0.073    0.000 <frozen importlib._bootstrap_external>:131(_path_join)
+   222148    0.044    0.000    0.106    0.000 /Users/wesley/.local/share/uv/python/cpython-3.13.16-macos-aarch64-none/lib/python3.13/socket.py:100(_intenum_converter)
+   358275    0.043    0.000    3.216    0.000 /Users/wesley/Desktop/llm_gate/.venv/lib/python3.13/site-packages/httpcore/_async/connection.py:187(has_expired)
+
+
