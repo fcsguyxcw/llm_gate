@@ -20,3 +20,7 @@ playground/
 
 # Teaching workspace (local only)
 learn/
+
+# Agent instructions and private roadmap (local only)
+CLAUDE.md
+ROADMAP.md
